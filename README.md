@@ -67,6 +67,8 @@ The chunk stream is the program's bytes, then part 0's, part 1's and so on. A ch
 5. Unpacks, relocates, writes and reads back each chunk in the bottom half of VRAM, then writes the 3 byte size.
 6. Deletes the older copy with `_DeleteApp`, only after the new one is verified. The OS marks it and frees the space when it garbage collects.
 
+The installer program first switches the LCD to 8 bits per pixel and converts the top half of the screen (the status bar and "Installing...") into it, so the bottom half of VRAM, where it unpacks, is never shown. It switches back before it prints the result. A program that installs apps itself, like a package manager, has to keep that half of VRAM off the screen in its own way (graphx's back buffer is there).
+
 `appinst_find_app` finds a live app by name. The OS routine at `0x021100` also returns deleted apps.
 
 ## Installing from another program
