@@ -16,8 +16,8 @@ NO_DESCRIPTION = 3
 SIGNATURE_SIZE = 4 + 0x100
 MAGIC = b"APPINST\x01"
 PART_MAGIC = b"APPPART"
-CHUNK_SIZE = 0x8000
-PART_MAX = 65000
+CHUNK_SIZE = 0x10000
+PART_MAX = 65500
 MAX_PARTS = 99
 MAX_PREFIX = 6
 
@@ -84,14 +84,11 @@ def main():
         sys.exit(f"the part name {prefix} must be 1 to {MAX_PREFIX} upper case letters and digits, starting with a letter")
     image = app_image(ek_path, map_path)
     chunks = [compress(convbin, out_dir, i // CHUNK_SIZE, image[i:i + CHUNK_SIZE]) for i in range(0, len(image), CHUNK_SIZE)]
-    inline = b""
-    while chunks and len(MAGIC) + 18 + len(inline) + len(chunks[0]) <= int(inline_max):
-        inline += chunks.pop(0)
-    parts = []
-    for chunk in chunks:
-        if not parts or len(parts[-1]) + len(chunk) > PART_MAX:
-            parts.append(PART_MAGIC + bytes([len(parts)]))
-        parts[-1] += chunk
+    stream = b"".join(chunks)
+    inline = stream[:max(0, int(inline_max) - len(MAGIC) - 18)]
+    rest = stream[len(inline):]
+    room = PART_MAX - len(PART_MAGIC) - 1
+    parts = [PART_MAGIC + bytes([i]) + rest[at:at + room] for i, at in enumerate(range(0, len(rest), room))]
     if len(parts) > MAX_PARTS:
         sys.exit(f"{ek_path} needs {len(parts)} parts, at most {MAX_PARTS} are allowed")
     name = prefix.encode() if parts else b""

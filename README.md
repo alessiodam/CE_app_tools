@@ -6,6 +6,14 @@ The flash unlock comes from [CE-Programming/app_tools](https://github.com/CE-Pro
 
 ## Use it in an app
 
+Add CE_app_tools to your app's repository as a submodule named `app_tools`, so the version you build with is pinned in your repository:
+
+```sh
+git submodule add https://github.com/alessiodam/CE_app_tools app_tools
+```
+
+Clone with `git clone --recursive`, or run `git submodule update --init` after cloning. In GitHub Actions, set `submodules: true` on `actions/checkout`.
+
 Build the app with `APPLICATION = YES`, name the installer program with `PROGRAM`, and include `app.mk` after the toolchain makefile:
 
 ```make
@@ -13,7 +21,7 @@ NAME = Brainfck
 PROGRAM = BRAINFCK
 APPLICATION = YES
 APPLICATION_DESCRIPTION = "Brainfuck IDE"
-APP_TOOLS ?= ../CE_app_tools
+APP_TOOLS ?= app_tools
 
 include $(shell cedev-config --makefile)
 include $(APP_TOOLS)/app.mk
@@ -30,7 +38,7 @@ The build needs `python3`, and its files go to `installer/obj/PROGRAM/` in this 
 
 ## Format
 
-`installer/pack.py` takes the app out of the `.8ek` and cuts the zeroed BSS that convbin pads it with: `.data` and `.bss` share one load segment, so the image would carry every BSS byte. It fixes the header sizes and the init data size to match. The image is then cut into chunks of 32768 bytes (the last one shorter), and each chunk is zx7 compressed on its own. zx7 is used because the stock v15 convbin hangs on zx0 at these sizes.
+`installer/pack.py` takes the app out of the `.8ek` and cuts the zeroed BSS that convbin pads it with: `.data` and `.bss` share one load segment, so the image would carry every BSS byte. It fixes the header sizes and the init data size to match. The image is then cut into chunks of 65536 bytes (the last one shorter), and each chunk is zx7 compressed on its own. The packed chunks form one byte stream that fills the program up to `APP_INLINE_MAX` and then parts of 65500 bytes, so the number of files only depends on the packed size, not on the chunk size. zx7 is used because the stock v15 convbin hangs on zx0 at these sizes.
 
 The installer program holds its code, then the payload. All numbers are little endian.
 
@@ -38,15 +46,15 @@ The installer program holds its code, then the payload. All numbers are little e
 | --- | --- | --- |
 | 0 | 8 | `APPINST` and the format, `01` |
 | 8 | 3 | Image size: the app in flash without its 3 byte size |
-| 11 | 3 | Chunk size, `8000h` |
+| 11 | 3 | Chunk size, `10000h` (older builds `8000h`; readers take any value up to 76800, the unpack buffer) |
 | 14 | 1 | Number of parts, 0 to 99. 0 means one file |
 | 15 | 8 | Part name prefix, padded with `00` (empty when there are no parts) |
-| 23 | 3 | Bytes of chunks that follow in the program |
-| 26 | | Chunks |
+| 23 | 3 | Bytes of the chunk stream that follow in the program |
+| 26 | | The start of the chunk stream |
 
-A part is an appvar named the prefix (at most 6 characters) plus its number in decimal: `ONEAPP0`, `ONEAPP1`, ... `ONEAPP98`. Its data is `APPPART`, the part number as one byte, then chunks. Every part holds at most 65000 bytes and only whole chunks.
+A part is an appvar named the prefix (at most 6 characters) plus its number in decimal: `ONEAPP0`, `ONEAPP1`, ... `ONEAPP98`. Its data is `APPPART`, the part number as one byte, then the next bytes of the chunk stream, at most 65500 bytes in all.
 
-A chunk is its packed size (3 bytes), then the zx7 data. Chunks come in image order: the program's first, then part 0, part 1 and so on. Unpacked, every chunk is the chunk size except the last, and together they are the image size. The first chunk starts with the app header `81 0F`, whose length field plus 266 is the image size; the app name is at image offset `103h` and the code starts at `100h` plus the 3 byte value at `112h`. The relocation table runs from `12Ah` to the code in 6 byte entries: an offset into the code and a value; the installer writes the value plus the code's flash address at that offset.
+The chunk stream is the program's bytes, then part 0's, part 1's and so on. A chunk is its packed size (3 bytes), then the zx7 data, and it may be cut anywhere by the end of the program or of a part: readers read the stream byte by byte across those boundaries. Unpacked, every chunk is the chunk size except the last, and together they are the image size; nothing may follow the last chunk. The 8 byte magic occurs once in an installer (the installer code compares it in two pieces); a reader takes the first occurrence whose inline length fits. The first chunk starts with the app header `81 0F`, whose length field plus 266 is the image size; the app name is at image offset `103h` and the code starts at `100h` plus the 3 byte value at `112h`. The relocation table runs from `12Ah` to the code in 6 byte entries: an offset into the code and a value; the installer writes the value plus the code's flash address at that offset.
 
 ## Installing
 
@@ -71,7 +79,7 @@ A program such as a package manager can install apps from installers it download
 make -C tests/host
 ```
 
-It needs `clang`, `python3` and `convbin`, and runs the format, decoder and relocation tests with ASan and UBSan on `tests/fixtures`: `ONEAPP.8xp` (one file) and `multi/ONEAPP.8xp` with `multi/ONEAPP0.8xv` (`APP_INLINE_MAX=0`), both built from `tests/fixtures/oneapp`.
+It needs `clang`, `python3` and `convbin`, and runs the format, decoder and relocation tests with ASan and UBSan on `tests/fixtures`: `ONEAPP.8xp` (one file) and `multi/ONEAPP.8xp` with `multi/ONEAPP0.8xv` (`APP_INLINE_MAX=300`, so the chunk is cut between the program and the part), both built from `tests/fixtures/oneapp`.
 
 ## License
 

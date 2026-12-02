@@ -20,13 +20,16 @@
 #define INLINE_AT 23
 #define MAX_PARTS 99
 #define DECIMAL 10
+#define MAGIC_HEAD "APP"
+#define MAGIC_HEAD_SIZE 3
+#define MAGIC_TAIL "INST"
+#define MAGIC_TAIL_SIZE 4
 
-static const uint8_t magic[APPINST_MAGIC_SIZE] = {'A', 'P', 'P', 'I', 'N', 'S', 'T', APPINST_FORMAT};
 static const uint8_t part_magic[APPINST_PART_HEADER - 1] = {'A', 'P', 'P', 'P', 'A', 'R', 'T'};
 
 typedef struct {
-  const uint8_t *in;
-  const uint8_t *end;
+  appinst_reader_t *r;
+  size_t remaining;
   uint8_t mask;
   uint8_t bits;
   bool broken;
@@ -34,12 +37,18 @@ typedef struct {
 
 static uint32_t u24(const uint8_t *p) { return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16; }
 
+static bool magic_at(const uint8_t *p)
+{
+  return !memcmp(p, MAGIC_HEAD, MAGIC_HEAD_SIZE) && !memcmp(p + MAGIC_HEAD_SIZE, MAGIC_TAIL, MAGIC_TAIL_SIZE) &&
+         p[APPINST_MAGIC_SIZE - 1] == APPINST_FORMAT;
+}
+
 bool appinst_find(const uint8_t *program, size_t size, const uint8_t **payload, size_t *length)
 {
   for (size_t i = 0; i + APPINST_HEADER_SIZE <= size; i++) {
-    if (program[i] != magic[0] || memcmp(program + i, magic, APPINST_MAGIC_SIZE)) continue;
+    if (!magic_at(program + i)) continue;
     size_t total = APPINST_HEADER_SIZE + u24(program + i + INLINE_AT);
-    if (total > size - i) return false;
+    if (total > size - i) continue;
     *payload = program + i;
     *length = total;
     return true;
@@ -50,7 +59,7 @@ bool appinst_find(const uint8_t *program, size_t size, const uint8_t **payload, 
 bool appinst_open(appinst_reader_t *r, const uint8_t *payload, size_t length, appinst_part_t part)
 {
   memset(r, 0, sizeof(*r));
-  if (length < APPINST_HEADER_SIZE || memcmp(payload, magic, APPINST_MAGIC_SIZE)) return false;
+  if (length < APPINST_HEADER_SIZE || !magic_at(payload)) return false;
   r->image_size = u24(payload + SIZE_AT);
   r->chunk_size = u24(payload + CHUNK_AT);
   r->parts = payload[PARTS_AT];
@@ -85,13 +94,21 @@ static bool open_part(appinst_reader_t *r)
   return true;
 }
 
+static bool stream_byte(appinst_reader_t *r, uint8_t *out)
+{
+  while (!r->left)
+    if (!open_part(r)) return false;
+  *out = *r->in++;
+  r->left--;
+  return true;
+}
+
 static uint8_t next_byte(bits_t *b)
 {
-  if (b->in == b->end) {
-    b->broken = true;
-    return 0;
-  }
-  return *b->in++;
+  uint8_t byte = 0;
+  if (!b->remaining || !stream_byte(b->r, &byte)) b->broken = true;
+  else b->remaining--;
+  return byte;
 }
 
 static uint8_t next_bit(bits_t *b)
@@ -105,35 +122,41 @@ static uint8_t next_bit(bits_t *b)
   return bit;
 }
 
-size_t appinst_unpack(const uint8_t *packed, size_t packed_size, uint8_t *out, size_t capacity)
+static size_t unpack(bits_t *b, uint8_t *out, size_t capacity)
 {
-  bits_t b = {packed, packed + packed_size, 0, 0, false};
   size_t n = 0;
   if (!capacity) return 0;
-  out[n++] = next_byte(&b);
-  while (!b.broken) {
-    if (!next_bit(&b)) {
+  out[n++] = next_byte(b);
+  while (!b->broken) {
+    if (!next_bit(b)) {
       if (n == capacity) return 0;
-      out[n++] = next_byte(&b);
+      out[n++] = next_byte(b);
       continue;
     }
     uint8_t zeros = 0;
-    while (!b.broken && !next_bit(&b))
-      if (++zeros == GAMMA_LIMIT) return b.broken ? 0 : n;
+    while (!b->broken && !next_bit(b))
+      if (++zeros == GAMMA_LIMIT) return b->broken ? 0 : n;
     size_t length = 1;
-    while (zeros--) length = length << 1 | next_bit(&b);
+    while (zeros--) length = length << 1 | next_bit(b);
     length++;
-    size_t offset = next_byte(&b);
+    size_t offset = next_byte(b);
     if (offset >= LONG_OFFSET) {
       uint8_t high = 0;
-      for (uint8_t i = 0; i < 4; i++) high = (uint8_t)(high << 1 | next_bit(&b));
+      for (uint8_t i = 0; i < 4; i++) high = (uint8_t)(high << 1 | next_bit(b));
       offset = ((offset & (LONG_OFFSET - 1)) | (size_t)high << 7) + LONG_OFFSET;
     }
     offset++;
-    if (b.broken || offset > n || length > capacity - n) return 0;
+    if (b->broken || offset > n || length > capacity - n) return 0;
     for (; length; length--, n++) out[n] = out[n - offset];
   }
   return 0;
+}
+
+size_t appinst_unpack(const uint8_t *packed, size_t packed_size, uint8_t *out, size_t capacity)
+{
+  appinst_reader_t r = {.in = packed, .left = packed_size};
+  bits_t b = {&r, packed_size, 0, 0, false};
+  return unpack(&b, out, capacity);
 }
 
 static bool first_chunk_ok(appinst_reader_t *r, const uint8_t *chunk)
@@ -148,16 +171,16 @@ static bool first_chunk_ok(appinst_reader_t *r, const uint8_t *chunk)
 
 size_t appinst_next(appinst_reader_t *r, uint8_t *out)
 {
+  uint8_t length[3];
   if (r->offset == r->image_size) return 0;
-  while (!r->left)
-    if (!open_part(r)) return 0;
-  if (r->left < 3) return 0;
-  size_t packed = u24(r->in),
-         want = r->image_size - r->offset < r->chunk_size ? r->image_size - r->offset : r->chunk_size;
-  if (packed > r->left - 3 || appinst_unpack(r->in + 3, packed, out, want) != want) return 0;
+  for (uint8_t i = 0; i < sizeof(length); i++)
+    if (!stream_byte(r, &length[i])) return 0;
+  size_t want = r->image_size - r->offset < r->chunk_size ? r->image_size - r->offset : r->chunk_size;
+  bits_t b = {r, u24(length), 0, 0, false};
+  if (unpack(&b, out, want) != want) return 0;
+  for (uint8_t skipped; b.remaining; b.remaining--)
+    if (!stream_byte(r, &skipped)) return 0;
   if (!r->offset && !first_chunk_ok(r, out)) return 0;
-  r->in += 3 + packed;
-  r->left -= 3 + packed;
   r->offset += want;
   return want;
 }

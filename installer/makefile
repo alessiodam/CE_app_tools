@@ -21,3 +21,5 @@ include $(shell cedev-config --makefile)
 $(OBJDIR)/payload.bin: $(APP) $(APP_MAP) pack.py makefile
 	$(Q)$(call MKDIR,$(@D))
 	$(Q)python3 pack.py $(APP) $(APP_MAP) $(OBJDIR) $(PARTS) $(INLINE_MAX) $(CONVBIN) $(OBJDIR)/parts
+
+$(OBJDIR)/src/payload.s.o: $(OBJDIR)/payload.bin
