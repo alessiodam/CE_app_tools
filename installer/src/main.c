@@ -10,6 +10,7 @@ static const char *const lines[][2] = {
     [APPINST_INSTALLED] = {"It is installed. Open it", "with the apps key."},
     [APPINST_SAME] = {"It is already installed.", "Open it with the apps key."},
     [APPINST_DAMAGED] = {"This installer is damaged.", "Download it again."},
+    [APPINST_MISSING_PART] = {"A part of the app is", "missing. Send all files."},
     [APPINST_UNSUPPORTED] = {"This calculator can't", "install apps this way."},
     [APPINST_NO_ROOM] = {"Not enough free archive.", "Run GarbageCollect first."},
     [APPINST_WRITE_FAILED] = {"Writing to flash failed.", "Run this installer again."},
@@ -18,11 +19,9 @@ static const char *const lines[][2] = {
 int main(void)
 {
   char name[APPINST_NAME_SIZE + 1] = "App";
-  appinst_packed_t packed;
-  uint8_t result = APPINST_DAMAGED;
   os_ClrHome();
   os_PutStrFull("Installing...");
-  if (appinst_find(payload, (size_t)(payload_end - payload), &packed)) result = appinst_install(&packed, name);
+  uint8_t result = appinst_install(payload, (size_t)(payload_end - payload), name);
   os_ClrHome();
   os_PutStrFull(name);
   os_NewLine();

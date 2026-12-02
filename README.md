@@ -1,8 +1,8 @@
 # CE_app_tools
 
-One-file installers for TI-84 Plus CE flash apps built with the [CE C toolchain](https://github.com/CE-Programming/toolchain). A user sends one program, runs it once, and the app is in the apps menu. Running it again says the app is already installed, and a newer installer replaces the old app.
+Installers for TI-84 Plus CE flash apps built with the [CE C toolchain](https://github.com/CE-Programming/toolchain). A user sends the installer program, and its appvar parts when the app is too big for one program, runs it once, and the app is in the apps menu. Running it again says the app is already installed, and a newer installer replaces the old app.
 
-The flash unlock comes from [CE-Programming/app_tools](https://github.com/CE-Programming/app_tools), which installs an app from a program plus appvar parts.
+The flash unlock comes from [CE-Programming/app_tools](https://github.com/CE-Programming/app_tools), which installs an app from a program plus uncompressed appvar parts.
 
 ## Use it in an app
 
@@ -19,27 +19,45 @@ include $(shell cedev-config --makefile)
 include $(APP_TOOLS)/app.mk
 ```
 
-`make` then builds `bin/NAME.8ek` and the installer `bin/PROGRAM.8xp`. Publish only the `.8xp`. The build needs `python3`, and its files go to `installer/obj/PROGRAM/` in this folder.
+`make` builds `bin/NAME.8ek`, the installer `bin/PROGRAM.8xp`, and when the packed app doesn't fit in the program, the parts `bin/PARTS0.8xv`, `bin/PARTS1.8xv` and so on. Publish the `.8xp` and every part.
 
-## What the installer holds
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `APP_PARTS` | the first 6 characters of `PROGRAM` | Name of the parts, followed by the part number |
+| `APP_INLINE_MAX` | 60000 | Bytes of packed app the program itself may hold. `0` puts everything in parts |
 
-| Part | What it is |
-| --- | --- |
-| Installer code | About 3 KB: unpack, relocate, flash write |
-| `APPINST` header | `APPINST`, format byte `1`, packed size (3 bytes, little endian) |
-| Packed app | The app from the `.8ek`, zx7 compressed |
+The build needs `python3`, and its files go to `installer/obj/PROGRAM/` in this folder.
 
-`installer/pack.py` takes the app out of the `.8ek` and cuts the zeroed BSS that convbin pads it with: `.data` and `.bss` share one load segment, so the image would carry every BSS byte. It also fixes the header sizes and the init data size. The app must fit in 76,797 bytes, the bottom half of VRAM, where the installer unpacks it. zx7 is used because the stock v15 convbin hangs on zx0 at this size.
+## Format
+
+`installer/pack.py` takes the app out of the `.8ek` and cuts the zeroed BSS that convbin pads it with: `.data` and `.bss` share one load segment, so the image would carry every BSS byte. It fixes the header sizes and the init data size to match. The image is then cut into chunks of 32768 bytes (the last one shorter), and each chunk is zx7 compressed on its own. zx7 is used because the stock v15 convbin hangs on zx0 at these sizes.
+
+The installer program holds its code, then the payload. All numbers are little endian.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | `APPINST` and the format, `01` |
+| 8 | 3 | Image size: the app in flash without its 3 byte size |
+| 11 | 3 | Chunk size, `8000h` |
+| 14 | 1 | Number of parts, 0 to 99. 0 means one file |
+| 15 | 8 | Part name prefix, padded with `00` (empty when there are no parts) |
+| 23 | 3 | Bytes of chunks that follow in the program |
+| 26 | | Chunks |
+
+A part is an appvar named the prefix (at most 6 characters) plus its number in decimal: `ONEAPP0`, `ONEAPP1`, ... `ONEAPP98`. Its data is `APPPART`, the part number as one byte, then chunks. Every part holds at most 65000 bytes and only whole chunks.
+
+A chunk is its packed size (3 bytes), then the zx7 data. Chunks come in image order: the program's first, then part 0, part 1 and so on. Unpacked, every chunk is the chunk size except the last, and together they are the image size. The first chunk starts with the app header `81 0F`, whose length field plus 266 is the image size; the app name is at image offset `103h` and the code starts at `100h` plus the 3 byte value at `112h`. The relocation table runs from `12Ah` to the code in 6 byte entries: an offset into the code and a value; the installer writes the value plus the code's flash address at that offset.
 
 ## Installing
 
 `appinst_install` in `src/install.c`:
 
-1. Unpacks the app into VRAM with a bounded zx7 decoder that refuses broken or hostile data.
+1. Unpacks every chunk once, with a bounded zx7 decoder that refuses broken or hostile data, to check the whole app and find every part before touching flash.
 2. Checks the boot code's flash unlock. Calculators where it doesn't match get a message instead.
-3. Relocates the app for the address of an installed copy and compares. The same bytes means already installed.
-4. Places the app below the last app in the chain, refuses when an archived variable sits in those pages or the page below, relocates it, writes it with its 3 byte size and reads it back.
-5. Deletes the older copy with `_DeleteApp`, only after the new one is verified. The OS marks it and frees the space when it garbage collects.
+3. Relocates each chunk for the address of an installed copy and compares. The same bytes means already installed.
+4. Places the app below the last app in the chain, refuses when an archived variable sits in those pages or the page below, and erases them.
+5. Unpacks, relocates, writes and reads back each chunk in the bottom half of VRAM, then writes the 3 byte size.
+6. Deletes the older copy with `_DeleteApp`, only after the new one is verified. The OS marks it and frees the space when it garbage collects.
 
 `appinst_find_app` finds a live app by name. The OS routine at `0x021100` also returns deleted apps.
 
@@ -53,7 +71,7 @@ A program such as a package manager can install apps from installers it download
 make -C tests/host
 ```
 
-It needs `clang`, `python3` and `convbin`, and runs the decoder, header and relocation tests with ASan and UBSan.
+It needs `clang`, `python3` and `convbin`, and runs the format, decoder and relocation tests with ASan and UBSan on `tests/fixtures`: `ONEAPP.8xp` (one file) and `multi/ONEAPP.8xp` with `multi/ONEAPP0.8xv` (`APP_INLINE_MAX=0`), both built from `tests/fixtures/oneapp`.
 
 ## License
 

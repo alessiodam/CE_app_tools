@@ -2,3 +2,4 @@ obj/
 bin/
 tests/host/host_test
 tests/host/sample.*
+.vscode/c_cpp_properties.json

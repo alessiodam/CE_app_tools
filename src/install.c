@@ -8,8 +8,8 @@
 #define APP_LIVE 0x81
 #define APP_NAME 0x103
 #define CHAIN_END 0xFFFFFF
+#define ARCHIVED_HEADER 10
 #define PAGE(address) ((uint24_t)(address) >> 16)
-#define PAGE_BASE(page) ((uint8_t *)((uint24_t)(page) << 16))
 
 void delete_app(uint8_t *app);
 bool port_setup(void);
@@ -36,6 +36,15 @@ uint8_t *appinst_find_app(const char *name)
   return NULL;
 }
 
+const uint8_t *appinst_appvar(const char *name, size_t *size)
+{
+  uint8_t *data;
+  if (!os_ChkFindSym(OS_TYPE_APPVAR, name, NULL, (void **)&data)) return NULL;
+  if (data < os_RamStart) data += ARCHIVED_HEADER + strlen(name);
+  *size = *(uint16_t *)data;
+  return data + 2;
+}
+
 static bool archive_clear(const uint8_t *start)
 {
   uint8_t lowest = PAGE(start) - 1;
@@ -47,32 +56,48 @@ static bool archive_clear(const uint8_t *start)
   return true;
 }
 
-static void write_app(uint8_t *start, const uint8_t *from, size_t length)
+static uint8_t broken(const appinst_reader_t *r) { return r->missing ? APPINST_MISSING_PART : APPINST_DAMAGED; }
+
+static bool same(const uint8_t *payload, size_t length, uint8_t *old)
 {
-  uint8_t *end = start + length;
-  for (uint8_t page = PAGE(end);; page--) {
-    uint8_t *low = PAGE_BASE(page) > start ? PAGE_BASE(page) : start;
-    uint8_t *high = PAGE_BASE(page + 1) < end ? PAGE_BASE(page + 1) : end;
-    if (high > low) flash_write(low, from + (low - start), (size_t)(high - low));
-    flash_erase(page - 1);
-    if (PAGE_BASE(page) <= start) return;
-  }
+  appinst_reader_t r;
+  size_t n;
+  if (!appinst_open(&r, payload, length, appinst_appvar)) return false;
+  for (size_t at = 0; (n = appinst_next(&r, BUFFER)); at += n)
+    if (!appinst_relocate(BUFFER, at, n, old, &r, (uint24_t)old) || memcmp(old + at, BUFFER, n)) return false;
+  return appinst_done(&r);
 }
 
-uint8_t appinst_install(const appinst_packed_t *packed, char name[APPINST_NAME_SIZE + 1])
+static uint8_t write_all(const uint8_t *payload, size_t length, uint8_t *start)
 {
-  size_t size = appinst_image_size(BUFFER, appinst_unpack(packed, BUFFER, APPINST_BUFFER_SIZE - APPINST_TRAILER));
-  if (!size) return APPINST_DAMAGED;
+  appinst_reader_t r;
+  size_t n;
+  appinst_open(&r, payload, length, appinst_appvar);
+  for (size_t at = 0; (n = appinst_next(&r, BUFFER)); at += n) {
+    if (!appinst_relocate(BUFFER, at, n, start, &r, (uint24_t)start)) return APPINST_DAMAGED;
+    flash_write(start + at, BUFFER, n);
+    if (memcmp(start + at, BUFFER, n)) return APPINST_WRITE_FAILED;
+  }
+  if (!appinst_done(&r)) return broken(&r);
+  uint24_t size = (uint24_t)r.image_size;
+  flash_write(start + size, &size, APPINST_TRAILER);
+  return memcmp(start + size, &size, APPINST_TRAILER) ? APPINST_WRITE_FAILED : APPINST_INSTALLED;
+}
+
+uint8_t appinst_install(const uint8_t *payload, size_t length, char name[APPINST_NAME_SIZE + 1])
+{
+  appinst_reader_t r;
+  if (!appinst_open(&r, payload, length, appinst_appvar) || !appinst_next(&r, BUFFER)) return broken(&r);
   appinst_name(BUFFER, name);
+  while (appinst_next(&r, BUFFER));
+  if (!appinst_done(&r)) return broken(&r);
   if (port_setup()) return APPINST_UNSUPPORTED;
   uint8_t *old = appinst_find_app(name);
-  if (old && appinst_relocate(BUFFER, size, (uint24_t)old) && !memcmp(old, BUFFER, size)) return APPINST_SAME;
-  uint8_t *start = last_app() - size - APPINST_TRAILER;
+  if (old && same(payload, length, old)) return APPINST_SAME;
+  uint8_t *end = last_app(), *start = end - r.image_size - APPINST_TRAILER;
   if (!archive_clear(start)) return APPINST_NO_ROOM;
-  if (!appinst_relocate(BUFFER, size, (uint24_t)start)) return APPINST_DAMAGED;
-  *(uint24_t *)(BUFFER + size) = size;
-  write_app(start, BUFFER, size + APPINST_TRAILER);
-  if (memcmp(start, BUFFER, size + APPINST_TRAILER)) return APPINST_WRITE_FAILED;
-  if (old) delete_app(old);
-  return APPINST_INSTALLED;
+  for (uint8_t page = PAGE(end) - 1; page >= PAGE(start) - 1; page--) flash_erase(page);
+  uint8_t written = write_all(payload, length, start);
+  if (written == APPINST_INSTALLED && old) delete_app(old);
+  return written;
 }
